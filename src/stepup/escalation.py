@@ -75,7 +75,8 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    result["level"] = None
     return result
 
 
@@ -87,7 +88,7 @@ def levels():
 def profiles(profile=DEFAULT_PROFILE):
     """Report the freshness window and the level ceiling of one profile."""
     _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_age": entry["max_age"],
@@ -99,7 +100,9 @@ def profiles(profile=DEFAULT_PROFILE):
 
 def need(action):
     """Name the lowest level an action accepts."""
-    return ACTIONS.get(action, "single")
+    if action not in ACTIONS:
+        raise ValueError(ERROR)
+    return ACTIONS[action]
 
 
 def issue(subject, level="single", issued=0, scopes=("read",), profile=DEFAULT_PROFILE):
@@ -146,10 +149,14 @@ def decode_claims(blob):
     if len(data) != BLOB_LEN:
         raise ValueError(ERROR)
     code = data[8]
+    if code not in CODES:
+        raise ValueError(ERROR)
     profile_code = data[14]
     if profile_code not in PROFILE_NAMES:
         raise ValueError(ERROR)
     mask = data[13]
+    if mask & ~MASK_LIMIT:
+        raise ValueError(ERROR)
     return {
         "subject": _unpad(data[0:8]),
         "level": CODES[code],
@@ -162,7 +169,10 @@ def decode_claims(blob):
 
 def evaluate(claims, action, now):
     """Decide whether the claims may run the action at this second."""
-    needed = need(action)
+    try:
+        needed = need(action)
+    except ValueError:
+        needed = None
     result = {
         "state": "rejected",
         "stage": "parse",
@@ -185,16 +195,19 @@ def evaluate(claims, action, now):
         return _fail(result, "parse", "malformed_claims")
     if mask & ~MASK_LIMIT:
         return _fail(result, "parse", "malformed_claims")
+    if needed is None:
+        return _fail(result, "parse", "malformed_action")
     result["level"] = level
     entry = PROFILES[profile]
-    if str(level) < str(needed):
+    if LEVEL_CODES[level] < LEVEL_CODES[needed]:
         return _fail(result, "level", "level_too_low")
     if LEVEL_CODES[level] > entry["max_level"]:
         return _fail(result, "level", "level_unavailable")
-    if int(now) - issued >= entry["max_age"]:
+    age = int(now) - issued
+    if age < 0 or age > entry["max_age"]:
         return _fail(result, "freshness", "stale_claims")
     bit = SCOPES.index(action)
-    if mask & (1 << bit):
+    if not mask & (1 << bit):
         return _fail(result, "scope", "scope_missing")
     result["state"] = "satisfied"
     result["stage"] = "settle"
